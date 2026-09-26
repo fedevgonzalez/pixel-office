@@ -34,7 +34,7 @@ Open http://localhost:3300 to see the app.
 - **`import type`** for type-only imports
 - **No unused locals or parameters** (`noUnusedLocals` / `noUnusedParameters` are enforced)
 - **No magic numbers** — centralize constants in `webview-ui/src/constants.ts` or CSS `:root` variables
-- See `CLAUDE.md` for the full set of conventions
+- See `AGENTS.md` for the full set of conventions
 
 ## Submitting Changes
 
