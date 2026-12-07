@@ -120,7 +120,7 @@ fn spawn_usage_poller(cfg: UsageConfig, stop: Arc<AtomicBool>, tx: Sender<Vec<Js
             let mut waited = 0_u64;
             while waited < usage::USAGE_POLL_INTERVAL_MS && !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(USAGE_SLEEP_STEP);
-                waited += 250;
+                waited += USAGE_SLEEP_STEP.as_millis();
             }
         }
     });
@@ -136,7 +136,7 @@ fn connect_ws(url: &str) -> Result<WebSocket<TcpStream>, String> {
     };
     let (host, port) = match authority.rfind(':') {
         Some(i) if !authority[i + 1..].is_empty() && authority[i + 1..].bytes().all(|b| b.is_ascii_digit()) => {
-            (&authority[..i], authority[i + 1..].parse::<u16>().unwrap_or(80))
+            (&authority[..i], authority[i + 1..].parse::<u16>().unwrap_or(DEFAULT_WS_PORT))
         }
         _ => (authority, DEFAULT_WS_PORT),
     };
