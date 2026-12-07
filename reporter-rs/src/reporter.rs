@@ -49,6 +49,13 @@ const SESSION_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const USAGE_SLEEP_STEP: Duration = Duration::from_millis(250);
 /// Puerto cuando la URL no lo trae.
 const DEFAULT_WS_PORT: u16 = 80;
+/// Sin argumentos ni `PIXEL_OFFICE_SERVER`: el server que `auto-launch.ps1` le
+/// pasa hoy al reporter JS.
+const DEFAULT_SERVER_URL: &str = "ws://pixel.lab:3300/ws/report";
+
+/// Poller de /usage del reporter anterior. Nunca dos a la vez: el viejo puede
+/// quedar entre el refresh y el guardado del token rotado.
+static PREVIOUS_POLLER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
 #[derive(Clone)]
 pub struct Config {
@@ -65,7 +72,7 @@ impl Config {
         Config {
             server_url: arg_url
                 .or_else(|| std::env::var("PIXEL_OFFICE_SERVER").ok())
-                .unwrap_or_else(|| "ws://localhost:3300/ws/report".into()),
+                .unwrap_or_else(|| DEFAULT_SERVER_URL.into()),
             machine_id: std::env::var("PIXEL_OFFICE_MACHINE_ID").unwrap_or_else(|_| hostname()),
             claude_root: claude::claude_projects_root(&home),
             cursor_root: codex::cursor_projects_root(&home),
@@ -106,7 +113,7 @@ pub struct Reporter {
 
 /// Hilo aparte: refresca las fuentes de /usage cada 60 s y las manda al hilo del
 /// socket (equivalente al event loop de Node, donde el fetch no bloquea).
-fn spawn_usage_poller(cfg: UsageConfig, stop: Arc<AtomicBool>, tx: Sender<Vec<Js>>) {
+fn spawn_usage_poller(cfg: UsageConfig, stop: Arc<AtomicBool>, tx: Sender<Vec<Js>>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut state = usage::UsageState::default();
         loop {
@@ -123,7 +130,7 @@ fn spawn_usage_poller(cfg: UsageConfig, stop: Arc<AtomicBool>, tx: Sender<Vec<Js
                 waited += USAGE_SLEEP_STEP.as_millis() as u64;
             }
         }
-    });
+    })
 }
 
 /// Conecta un `ws://host:port/path` con timeout de TCP (JS no lo tiene: queda
@@ -173,7 +180,13 @@ impl Reporter {
 
         let (tx, usage_rx) = std::sync::mpsc::channel();
         let usage_stop = Arc::new(AtomicBool::new(false));
-        spawn_usage_poller(usage_cfg, Arc::clone(&usage_stop), tx);
+        // Se espera al poller anterior (ya parado) antes de lanzar otro.
+        let previous = PREVIOUS_POLLER.lock().expect("poisoned").take();
+        if let Some(h) = previous {
+            let _ = h.join();
+        }
+        let poller = spawn_usage_poller(usage_cfg, Arc::clone(&usage_stop), tx);
+        *PREVIOUS_POLLER.lock().expect("poisoned") = Some(poller);
 
         let mut r = Reporter {
             cfg,
@@ -197,7 +210,7 @@ impl Reporter {
     /// hasta el próximo. Devuelve `false` cuando hubo shutdown.
     pub fn tick(&mut self) -> bool {
         if self.shutdown.load(Ordering::Relaxed) {
-            self.do_shutdown();
+            self.shutdown();
             return false;
         }
         let now = Instant::now();
@@ -236,15 +249,20 @@ impl Reporter {
         !self.shutdown.load(Ordering::Relaxed)
     }
 
-    /// Detiene el reporter (equivalente a matar el proceso node).
+    /// Claude Code dejó de correr: como el `Stop-Process -Force` del script, se
+    /// corta el socket sin `session-end` (el server limpia al ver el cierre).
     pub fn stop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        self.do_shutdown();
+        self.usage_stop.store(true, Ordering::Relaxed);
+        self.connected = false;
+        self.ws = None;
+        self.sessions.clear();
+        self.reconnect_at = None;
+        self.close_pending = false;
     }
 
-    fn do_shutdown(&mut self) {
+    /// Ctrl+C (el SIGINT del JS): `session-end` por sesión y cierre del socket.
+    pub fn shutdown(&mut self) {
         self.usage_stop.store(true, Ordering::Relaxed);
-        // Como el SIGINT del JS: `session-end` por sesión y cierre del socket.
         log("Shutting down...");
         for path in self.snapshot_paths() {
             self.end_session(&path);
@@ -652,25 +670,26 @@ impl Reporter {
         }
     }
 
-    /// Lee `[offset, size)` del archivo y devuelve el texto decodificado; `None` si
-    /// no hubo cambios o la lectura falló (el offset no avanza, igual que en JS).
-    fn read_chunk(file_path: &str, offset: u64) -> Option<String> {
+    /// Lee hasta el final del `stat` (`stat.size - offset` bytes, como el
+    /// `readSync` del JS) y devuelve el texto decodificado con el offset nuevo;
+    /// `None` si no hubo cambios o la lectura falló (el offset no avanza).
+    fn read_chunk(file_path: &str, offset: u64) -> Option<(String, u64)> {
         let (_, size) = stat(file_path)?;
         if size <= offset {
             return None;
         }
         let bytes = read_range(file_path, offset, size)?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        let new_offset = offset + bytes.len() as u64;
+        Some((String::from_utf8_lossy(&bytes).into_owned(), new_offset))
     }
 
     /// `readNewLines(filePath)` según el tipo de agente.
     fn read_new_lines(&mut self, file_path: &str) {
         let Some(i) = self.session_index(file_path) else { return };
         let agent = self.sessions[i].agent;
-        let Some(text) = Self::read_chunk(file_path, self.sessions[i].offset) else { return };
-        let Some((_, size)) = stat(file_path) else { return };
+        let Some((text, new_offset)) = Self::read_chunk(file_path, self.sessions[i].offset) else { return };
         let session = &mut self.sessions[i];
-        session.offset = size;
+        session.offset = new_offset;
         let text = std::mem::take(&mut session.line_buffer) + &text;
         let mut lines: Vec<&str> = text.split('\n').collect();
         session.line_buffer = lines.pop().unwrap_or("").to_string();
@@ -747,11 +766,296 @@ impl Reporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     #[test]
     fn connect_errors() {
         // Solo valida que la latencia de conexión falle rápido con un host cerrado.
         assert!(connect_ws("ws://127.0.0.1:1/").is_err());
         assert!(connect_ws("wss://x/").is_err());
+    }
+
+    #[test]
+    fn default_server_matches_auto_launch() {
+        std::env::remove_var("PIXEL_OFFICE_SERVER");
+        assert_eq!(Config::from_env(None).server_url, "ws://pixel.lab:3300/ws/report");
+        assert_eq!(Config::from_env(Some("ws://x:1/ws/report".into())).server_url, "ws://x:1/ws/report");
+    }
+
+    #[test]
+    fn offset_advances_exactly_by_bytes_read() {
+        use std::io::Write;
+        let p = std::env::temp_dir().join(format!("po-rs-race-{}.jsonl", std::process::id()));
+        std::fs::write(&p, b"a\n").unwrap();
+        let path = p.to_string_lossy().into_owned();
+        let (text, off) = Reporter::read_chunk(&path, 0).unwrap();
+        assert_eq!((text.as_str(), off), ("a\n", 2));
+        std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(b"b\n").unwrap();
+        let (text, off) = Reporter::read_chunk(&path, off).unwrap();
+        assert_eq!((text.as_str(), off), ("b\n", 4));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Server WS mínimo: acepta una conexión, graba los textos hasta el cierre y
+    /// los devuelve por el canal con si hubo frame de cierre.
+    fn ws_recorder() -> (String, Receiver<(Vec<String>, bool)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws/report", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut texts: Vec<String> = Vec::new();
+            let mut close_frame = false;
+            loop {
+                match ws.read() {
+                    Ok(Message::Text(t)) => texts.push(t.to_string()),
+                    Ok(Message::Close(_)) => {
+                        close_frame = true;
+                        let _ = ws.flush();
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send((texts, close_frame));
+        });
+        (url, rx)
+    }
+
+    /// `Config` de prueba apuntando a un home sintético con una sesión Claude.
+    fn cfg_with_session(url: &str, home: &std::path::Path) -> (Config, UsageConfig, String) {
+        let proj = home.join(".claude").join("projects").join("G--tmp-proyecto");
+        std::fs::create_dir_all(&proj).unwrap();
+        let file = proj.join("sess.jsonl");
+        std::fs::write(&file, b"{\"type\":\"user\",\"message\":{\"content\":\"hola\"}}\n").unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let cfg = Config {
+            server_url: url.into(),
+            machine_id: "TEST".into(),
+            claude_root: text(&home.join(".claude").join("projects")),
+            cursor_root: text(&home.join(".cursor").join("projects")),
+            codex_root: text(&home.join("codex")),
+        };
+        let usage_cfg = UsageConfig {
+            api_base: String::new(),
+            token_url: String::new(),
+            store_path: text(&home.join("no-store.json")),
+            credentials_path: text(&home.join("no-creds.json")),
+        };
+        (cfg, usage_cfg, text(&file))
+    }
+
+    fn tmp_home(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("po-rs-rep-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Los tests que arrancan un reporter se serializan: `start` espera al poller
+    /// de /usage del reporter anterior, que es un estado por proceso.
+    fn start_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap()
+    }
+
+    /// Al parar Claude Code el vigía corta el socket como el `Stop-Process -Force`
+    /// del script: sin `session-end`.
+    #[test]
+    fn stop_on_claude_exit_sends_no_session_end() {
+        let _g = start_lock();
+        let home = tmp_home("stop");
+        let (url, rx) = ws_recorder();
+        let (cfg, usage_cfg, file) = cfg_with_session(&url, &home);
+        let mut r = Reporter::start(cfg, usage_cfg, Arc::new(AtomicBool::new(false)));
+        assert!(r.session_index(&file).is_some(), "la sesión se sigue tras conectar");
+        r.stop();
+        let (texts, close_frame) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(texts.iter().any(|t| t.contains("\"session-start\"")), "llegó el arranque: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("\"session-end\"")), "{texts:?}");
+        assert!(!close_frame, "corte abrupto, sin frame de cierre");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Ctrl+C se mantiene como el SIGINT del JS: `session-end` y cierre del socket.
+    #[test]
+    fn ctrl_c_still_sends_session_end() {
+        let _g = start_lock();
+        let home = tmp_home("ctrlc");
+        let (url, rx) = ws_recorder();
+        let (cfg, usage_cfg, file) = cfg_with_session(&url, &home);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut r = Reporter::start(cfg, usage_cfg, Arc::clone(&shutdown));
+        assert!(r.session_index(&file).is_some());
+        shutdown.store(true, Ordering::Relaxed);
+        assert!(!r.tick());
+        let (texts, close_frame) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(texts.iter().any(|t| t.contains("\"session-end\"")), "{texts:?}");
+        assert!(close_frame, "cierre limpio del socket");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[derive(Clone, Debug)]
+    struct FakeRequest {
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    /// Server OAuth/API falso en 127.0.0.1 (nada sale de la máquina): registra cada
+    /// pedido y responde como Anthropic.
+    struct FakeAnthropic {
+        /// Demora la respuesta del primer POST al token endpoint.
+        hold_first_post: Option<Duration>,
+        /// Avisa cuando llegó el primer POST al token endpoint.
+        posted: Option<Sender<()>>,
+        /// Ante cada GET /usage manda el contenido crudo de este archivo.
+        snapshot: Option<(String, Sender<String>)>,
+    }
+
+    fn fake_anthropic(o: FakeAnthropic) -> (String, Receiver<FakeRequest>) {
+        use std::io::{Read, Write};
+        fn read_http(stream: &mut TcpStream) -> Option<FakeRequest> {
+            let mut buf = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).ok()?;
+                buf.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&buf).into_owned();
+            let mut lines = head.lines();
+            let mut first = lines.next()?.split(' ');
+            let method = first.next()?.to_string();
+            let path = first.next()?.to_string();
+            let len = lines
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0_u8; len];
+            stream.read_exact(&mut body).ok()?;
+            Some(FakeRequest { method, path, body: String::from_utf8_lossy(&body).into_owned() })
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut held = false;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let Some(req) = read_http(&mut stream) else { continue };
+                let _ = tx.send(req.clone());
+                if req.method == "POST" && !held {
+                    held = true;
+                    if let Some(p) = &o.posted {
+                        let _ = p.send(());
+                    }
+                    if let Some(d) = o.hold_first_post {
+                        std::thread::sleep(d);
+                    }
+                }
+                if req.path.ends_with("/usage") {
+                    if let Some((p, tx)) = &o.snapshot {
+                        let _ = tx.send(std::fs::read_to_string(p).unwrap_or_default());
+                    }
+                }
+                let resp = match req.method.as_str() {
+                    "POST" => r#"{"access_token":"AT-NEW","refresh_token":"RT-NEW","expires_in":3600}"#,
+                    _ if req.path.ends_with("/usage") => r#"{"five_hour":{"utilization":10},"seven_day":{"utilization":20}}"#,
+                    _ => r#"{"account":{"uuid":"U1","email":"x@y"}}"#,
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+            }
+        });
+        (base, rx)
+    }
+
+    /// Store con una cuenta adoptable (sin credenciales vivas): el primer poll
+    /// refresca con `RT-OLD`.
+    const ADOPTABLE_STORE: &str = r#"{"accounts":[{"id":"a","label":"A","accessToken":null,"refreshToken":"RT-OLD","expiresAt":0,"independent":false}]}"#;
+
+    fn usage_cfg_at(base: &str, home: &std::path::Path) -> (UsageConfig, String) {
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let store_path = text(&home.join("usage-accounts.json"));
+        std::fs::write(&store_path, ADOPTABLE_STORE).unwrap();
+        let cfg = UsageConfig {
+            api_base: base.to_string(),
+            token_url: format!("{base}/oauth/token"),
+            store_path: store_path.clone(),
+            credentials_path: text(&home.join("no-creds.json")),
+        };
+        (cfg, store_path)
+    }
+
+    /// Espera a que el poller haya hecho `n` lecturas de /usage.
+    fn wait_usage_gets(rx: &Receiver<FakeRequest>, n: usize) -> Vec<FakeRequest> {
+        let mut reqs: Vec<FakeRequest> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while reqs.iter().filter(|r| r.path.ends_with("/usage")).count() < n {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(r) => reqs.push(r),
+                Err(_) => break,
+            }
+        }
+        reqs
+    }
+
+    /// El refresh token rotado se guarda antes del `GET /usage`, no al final del poll.
+    #[test]
+    fn rotated_token_is_saved_before_usage_fetch() {
+        let _g = start_lock();
+        let home = tmp_home("save-first");
+        let (tx, snap_rx) = std::sync::mpsc::channel();
+        let (base, req_rx) = fake_anthropic(FakeAnthropic {
+            hold_first_post: None,
+            posted: None,
+            snapshot: Some((home.join("usage-accounts.json").to_string_lossy().into_owned(), tx)),
+        });
+        let (cfg, _) = usage_cfg_at(&base, &home);
+        let (rcfg, _, _) = cfg_with_session("ws://127.0.0.1:9/ws/report", &home);
+        let mut r = Reporter::start(rcfg, cfg, Arc::new(AtomicBool::new(false)));
+        let reqs = wait_usage_gets(&req_rx, 1);
+        r.stop();
+        assert!(reqs.iter().any(|r| r.method == "POST"), "hubo refresh: {reqs:?}");
+        let snapshot = snap_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(snapshot.contains("\"RT-NEW\""), "store al llegar el GET /usage: {snapshot}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Dos start/stop rápidos no lanzan dos pollers: un solo refresh por token.
+    #[test]
+    fn quick_restart_does_not_double_refresh() {
+        let _g = start_lock();
+        let home = tmp_home("restart");
+        let (posted_tx, posted_rx) = std::sync::mpsc::channel();
+        let (base, req_rx) = fake_anthropic(FakeAnthropic {
+            hold_first_post: Some(Duration::from_millis(1500)),
+            posted: Some(posted_tx),
+            snapshot: None,
+        });
+        let (ucfg, store_path) = usage_cfg_at(&base, &home);
+        let (cfg, _, _) = cfg_with_session("ws://127.0.0.1:9/ws/report", &home);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut r1 = Reporter::start(cfg.clone(), ucfg.clone(), Arc::clone(&shutdown));
+        // El primer poller quedó en medio del refresh, antes de guardar.
+        posted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        r1.stop();
+        let mut r2 = Reporter::start(cfg, ucfg, shutdown);
+        let reqs = wait_usage_gets(&req_rx, 2);
+        r2.stop();
+        let posts = reqs.iter().filter(|r| r.method == "POST").count();
+        assert_eq!(posts, 1, "un solo refresh por token: {reqs:?}");
+        assert_eq!(reqs.iter().filter(|r| r.body.contains("RT-OLD")).count(), 1, "RT-OLD se usó una sola vez");
+        assert!(!reqs.iter().any(|r| r.body.contains("RT-NEW")), "la cadena rotada no se vuelve a refrescar");
+        assert!(std::fs::read_to_string(&store_path).unwrap().contains("\"RT-NEW\""));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

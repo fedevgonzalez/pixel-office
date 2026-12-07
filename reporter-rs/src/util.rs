@@ -109,13 +109,14 @@ pub fn read_utf8_with_len(path: &str) -> Option<(String, usize)> {
     Some((content, len))
 }
 
-/// `fs.readFileSync(p)` acotado a `[start, end)`.
+/// `fs.readFileSync(p)` acotado a `[start, end)`: nunca lee más allá de `end`,
+/// así que lo que se agregue durante la lectura queda para el próximo poll.
 pub fn read_range(path: &str, start: u64, end: u64) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = fs::File::open(path).ok()?;
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::with_capacity((end - start) as usize);
-    f.read_to_end(&mut buf).ok()?;
+    f.take(end - start).read_to_end(&mut buf).ok()?;
     Some(buf)
 }
 

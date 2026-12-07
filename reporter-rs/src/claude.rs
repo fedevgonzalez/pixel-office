@@ -31,18 +31,23 @@ pub fn resolve_folder_name(hash_name: &str) -> String {
 }
 
 /// Limpieza del fallback: `^Local-Sites-` y `-app-public$` (case-insensitive).
-fn clean_fallback(fallback: &str) -> String {
-    const LOCAL_SITES: &str = "Local-Sites-";
-    let mut out = fallback.to_string();
-    if out.len() >= LOCAL_SITES.len() && is_ci_equal(&out[..LOCAL_SITES.len()], LOCAL_SITES) {
-        out = out[LOCAL_SITES.len()..].to_string();
+    fn clean_fallback(fallback: &str) -> String {
+        const LOCAL_SITES: &str = "Local-Sites-";
+        const APP_PUBLIC: &str = "-app-public";
+        let out = fallback.to_string();
+        // `get(..n)` / `is_char_boundary`: un corte por bytes paniquea con no-ASCII.
+        let head = out.get(..LOCAL_SITES.len()).filter(|h| is_ci_equal(h, LOCAL_SITES));
+        let start = if head.is_some() { LOCAL_SITES.len() } else { 0 };
+        let tail = out[start..]
+            .len()
+            .checked_sub(APP_PUBLIC.len())
+            .and_then(|n| out.get(start + n..))
+            .filter(|t| is_ci_equal(t, APP_PUBLIC));
+        match tail {
+            Some(_) => out[start..out.len() - APP_PUBLIC.len()].to_string(),
+            None => out[start..].to_string(),
+        }
     }
-    const APP_PUBLIC: &str = "-app-public";
-    if out.len() >= APP_PUBLIC.len() && is_ci_equal(&out[out.len() - APP_PUBLIC.len()..], APP_PUBLIC) {
-        out.truncate(out.len() - APP_PUBLIC.len());
-    }
-    out
-}
 
 /// `hashName.match(/^([a-zA-Z])--(.*)$/) || hashName.match(/^([a-zA-Z])-(.*)$/)`
 fn drive_split(hash_name: &str) -> Option<(String, &str)> {
@@ -276,5 +281,11 @@ mod tests {
         assert_eq!(clean_fallback("LOCAL-SITES-mi-sitio-APP-PUBLIC"), "mi-sitio");
         assert_eq!(clean_fallback("mi-sitio-app-public"), "mi-sitio");
         assert_eq!(clean_fallback("otro"), "otro");
+    }
+
+    #[test]
+    fn clean_fallback_non_ascii_no_panic() {
+        assert_eq!(clean_fallback("abcdefghijké-x"), "abcdefghijké-x");
+        assert_eq!(clean_fallback("é-app-publicx"), "é-app-publicx");
     }
 }

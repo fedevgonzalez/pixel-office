@@ -5,7 +5,7 @@
 //! Uso: `pixel-office-reporter-rs [server-url]`
 //!
 //! Variables de entorno (las mismas que el reporter JS):
-//!   PIXEL_OFFICE_SERVER        — WebSocket URL (default ws://localhost:3300/ws/report)
+//!   PIXEL_OFFICE_SERVER        — WebSocket URL (default ws://pixel.lab:3300/ws/report)
 //!   PIXEL_OFFICE_MACHINE_ID    — identificador de máquina (default: hostname)
 //!   CODEX_SESSIONS_DIR         — carpeta de rollouts de Codex
 
@@ -142,7 +142,7 @@ fn run_supervisor(cfg: reporter::Config, usage_cfg: usage::UsageConfig) {
         }
     }
     if let Some(r) = reporter.as_mut() {
-        r.stop();
+        r.shutdown();
     }
 }
 

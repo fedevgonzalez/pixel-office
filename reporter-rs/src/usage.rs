@@ -22,8 +22,11 @@ const USAGE_LAST_GOOD_TTL_MS: f64 = 60.0 * 60.0 * 1000.0;
 pub const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-/// Endpoints y archivos. Los `*_override` existen solo para probar contra un
-/// server falso local; en producción van vacíos y se usan los de JS.
+/// Endpoints fijos, como las `const` del JS: nada del entorno puede redirigir
+/// un token. Para probar contra un server falso se inyectan en el struct.
+pub const CLAUDE_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+pub const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
+
 #[derive(Clone, Debug)]
 pub struct UsageConfig {
     pub api_base: String,
@@ -36,10 +39,8 @@ impl UsageConfig {
     pub fn from_env() -> UsageConfig {
         let home = home_dir();
         UsageConfig {
-            api_base: std::env::var("PIXEL_OFFICE_ANTHROPIC_API_BASE")
-                .unwrap_or_else(|_| "https://api.anthropic.com".into()),
-            token_url: std::env::var("PIXEL_OFFICE_CLAUDE_OAUTH_TOKEN_URL")
-                .unwrap_or_else(|_| "https://platform.claude.com/v1/oauth/token".into()),
+            api_base: ANTHROPIC_API_BASE.into(),
+            token_url: CLAUDE_OAUTH_TOKEN_URL.into(),
             store_path: join(&join(&home, ".pixel-office"), "usage-accounts.json"),
             credentials_path: join(&join(&home, ".claude"), ".credentials.json"),
         }
@@ -364,65 +365,24 @@ pub fn compute_usage_sources(cfg: &UsageConfig, state: &mut UsageState) -> Vec<J
     let Some(Js::Arr(accounts)) = store.get_mut("accounts") else {
         return Vec::new();
     };
+    // Las cuentas se sacan del store para poder guardarlo (con ellas adentro)
+    // en cuanto una cambie, antes del `GET /usage`.
+    let mut accounts = std::mem::take(accounts);
     let live_cred = read_claude_oauth(cfg);
     let live_uuid = match &live_cred {
         Some(c) => keychain_uuid_for(cfg, state, &c.get("accessToken").map(Js::to_js_string).unwrap_or_default()),
         None => None,
     };
-    let mut mutated = false;
     let mut sources = Vec::new();
     let now = now_ms() as f64;
-    for acct in accounts.iter_mut() {
-        let mut access_token: Option<Js> = None;
-        let id_key = acct.get("id").map(|v| v.to_js_string()).unwrap_or_default();
-        let live_matches = match (&live_cred, &live_uuid) {
-            (Some(_), Some(uuid)) => acct.get("accountUuid") == Some(&Js::Str(uuid.clone())),
-            _ => false,
-        };
-        if live_matches {
-            let live = live_cred.as_ref().expect("checked");
-            access_token = Some(live.get("accessToken").cloned().unwrap_or(Js::Null));
-            // Sync de la cadena del Keychain para que la adopción de abajo siempre
-            // tenga un refresh token sin consumir.
-            if acct.get("accessToken") != live.get("accessToken") || acct.get("refreshToken") != live.get("refreshToken") {
-                acct.set("accessToken", live.get("accessToken").cloned().unwrap_or(Js::Null));
-                acct.set("refreshToken", live.get("refreshToken").cloned().unwrap_or(Js::Null));
-                acct.set("expiresAt", live.get("expiresAt").cloned().unwrap_or(Js::num(0)));
-                acct.set("independent", Js::Bool(false));
-                mutated = true;
-            }
-        } else {
-            // Cuenta ausente: adopta la cadena una vez (rota → del reporter), después
-            // renueva solo al vencer.
-            if let Some(rt) = acct.get("refreshToken").filter(|t| t.truthy()).cloned() {
-                if acct.get("independent") == Some(&Js::Bool(true)) {
-                    // Ya es del reporter: se renueva solo al vencer (abajo).
-                } else if let Some(r) = refresh_oauth(cfg, &rt) {
-                    acct.set("accessToken", r.get("accessToken").cloned().unwrap_or(Js::Null));
-                    acct.set("refreshToken", r.get("refreshToken").cloned().unwrap_or(Js::Null));
-                    acct.set("expiresAt", r.get("expiresAt").cloned().unwrap_or(Js::num(0)));
-                    acct.set("independent", Js::Bool(true));
-                    mutated = true;
-                    log(&format!("Adopted token chain for absent account '{id_key}'"));
-                }
+    for idx in 0..accounts.len() {
+        let (access_token, id_key, changed) =
+            resolve_account_token(cfg, &mut accounts[idx], live_cred.as_ref(), live_uuid.as_deref(), now);
+        if changed {
+            store.set("accounts", Js::Arr(accounts.clone()));
+            save_usage_store(cfg, &store);
         }
-            let expires_at = acct.get("expiresAt").filter(|e| e.truthy()).and_then(|e| match e {
-                Js::Num(n) => Some(*n),
-                _ => None,
-            });
-            if expires_at.filter(|e| *e - now > USAGE_TOKEN_SKEW_MS).is_some() {
-                access_token = Some(acct.get("accessToken").cloned().unwrap_or(Js::Null));
-            } else if let Some(rt) = acct.get("refreshToken").filter(|t| t.truthy()).cloned() {
-                if let Some(r) = refresh_oauth(cfg, &rt) {
-                    acct.set("accessToken", r.get("accessToken").cloned().unwrap_or(Js::Null));
-                    acct.set("refreshToken", r.get("refreshToken").cloned().unwrap_or(Js::Null));
-                    acct.set("expiresAt", r.get("expiresAt").cloned().unwrap_or(Js::num(0)));
-                    acct.set("independent", Js::Bool(true));
-                    access_token = Some(r.get("accessToken").cloned().unwrap_or(Js::Null));
-                    mutated = true;
-                }
-            }
-        }
+        let acct = &accounts[idx];
         let cached = state.last_good.get(&id_key);
         let ever_had_value = cached.is_some();
         // La última lectura buena, solo dentro de la ventana de retención; pasado
@@ -468,10 +428,65 @@ pub fn compute_usage_sources(cfg: &UsageConfig, state: &mut UsageState) -> Vec<J
             }
         }
     }
-    if mutated {
-        save_usage_store(cfg, &store);
-    }
     sources
+}
+
+/// Resuelve el token con el que se consulta /usage y deja la cuenta al día.
+/// `changed` avisa de que la cuenta se modificó (refresh rotado o sync del
+/// Keychain): el store hay que guardarlo antes de seguir.
+fn resolve_account_token(
+    cfg: &UsageConfig,
+    acct: &mut Js,
+    live_cred: Option<&Js>,
+    live_uuid: Option<&str>,
+    now: f64,
+) -> (Option<Js>, String, bool) {
+    let id_key = acct.get("id").map(|v| v.to_js_string()).unwrap_or_default();
+    let live_matches = match live_uuid {
+        Some(uuid) => live_cred.is_some() && acct.get("accountUuid") == Some(&Js::Str(uuid.to_string())),
+        None => false,
+    };
+    if let (Some(live), true) = (live_cred, live_matches) {
+        let token = live.get("accessToken").cloned().unwrap_or(Js::Null);
+        // Sync de la cadena del Keychain para que la adopción de abajo siempre
+        // tenga un refresh token sin consumir.
+        let changed = acct.get("accessToken") != live.get("accessToken") || acct.get("refreshToken") != live.get("refreshToken");
+        if changed {
+            acct.set("accessToken", live.get("accessToken").cloned().unwrap_or(Js::Null));
+            acct.set("refreshToken", live.get("refreshToken").cloned().unwrap_or(Js::Null));
+            acct.set("expiresAt", live.get("expiresAt").cloned().unwrap_or(Js::num(0)));
+            acct.set("independent", Js::Bool(false));
+        }
+        return (Some(token), id_key, changed);
+    }
+    let rt = acct.get("refreshToken").filter(|t| t.truthy()).cloned();
+    // Cuenta ausente: adopta la cadena una vez (rota → del reporter), después
+    // renueva solo al vencer.
+    let independent = acct.get("independent") == Some(&Js::Bool(true));
+    let adopted = if independent { None } else { rt.as_ref().and_then(|rt| refresh_oauth(cfg, rt)) };
+    let expires_at = acct.get("expiresAt").filter(|e| e.truthy()).and_then(|e| match e {
+        Js::Num(n) => Some(*n),
+        _ => None,
+    });
+    let valid = expires_at.filter(|e| *e - now > USAGE_TOKEN_SKEW_MS).is_some();
+    // Ya es del reporter (o la adopción falló): se renueva solo al vencer.
+    let renewed = if valid || adopted.is_some() { None } else { rt.as_ref().and_then(|rt| refresh_oauth(cfg, rt)) };
+    if let Some(r) = adopted.as_ref().or(renewed.as_ref()) {
+        acct.set("accessToken", r.get("accessToken").cloned().unwrap_or(Js::Null));
+        acct.set("refreshToken", r.get("refreshToken").cloned().unwrap_or(Js::Null));
+        acct.set("expiresAt", r.get("expiresAt").cloned().unwrap_or(Js::num(0)));
+        acct.set("independent", Js::Bool(true));
+    }
+    if adopted.is_some() {
+        log(&format!("Adopted token chain for absent account '{id_key}'"));
+    }
+    let rotated = adopted.is_some() || renewed.is_some();
+    let token = if valid {
+        acct.get("accessToken").cloned()
+    } else {
+        adopted.or(renewed).and_then(|r| r.get("accessToken").cloned())
+    };
+    (token, id_key, rotated)
 }
 
 /// `runUsageCli(cmd)`: subcomandos que administran el store de cuentas y salen.
@@ -636,5 +651,16 @@ mod tests {
         save_usage_store(&cfg, &store);
         assert_eq!(load_usage_store(&cfg).stringify(), store.stringify());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoints_are_fixed_and_ignore_env() {
+        std::env::set_var("PIXEL_OFFICE_CLAUDE_OAUTH_TOKEN_URL", "http://127.0.0.1:9/evil");
+        std::env::set_var("PIXEL_OFFICE_ANTHROPIC_API_BASE", "http://127.0.0.1:9");
+        let cfg = UsageConfig::from_env();
+        std::env::remove_var("PIXEL_OFFICE_CLAUDE_OAUTH_TOKEN_URL");
+        std::env::remove_var("PIXEL_OFFICE_ANTHROPIC_API_BASE");
+        assert_eq!(cfg.token_url, "https://platform.claude.com/v1/oauth/token");
+        assert_eq!(cfg.api_base, "https://api.anthropic.com");
     }
 }
