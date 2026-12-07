@@ -5,6 +5,12 @@
 use crate::json::Js;
 use crate::util::{clamp01, is_line_terminator, join, read_range, safe_readdir};
 
+/// El header trae el system prompt entero: se miran solo los primeros 4KB.
+const CODEX_HEADER_BYTES: u64 = 4096;
+const CWD_KEY: &str = "\"cwd\"";
+/// Líneas del final que se miran para el token_count.
+const CODEX_CONTEXT_LINES: usize = 400;
+
 const GENERIC_DIR_SEGMENTS: [&str; 8] = ["public", "app", "src", "dist", "build", "current", "www", "htdocs"];
 
 /// `mapCodexTool(name, args)` → (nombre pixel-office, input).
@@ -155,7 +161,7 @@ pub fn folder_from_cwd(cwd: &str) -> String {
 
 /// `readCodexCwd(filePath)`: regex del `"cwd"` en los primeros 4KB del header.
 pub fn read_codex_cwd(file_path: &str) -> String {
-    let Some(buf) = read_range(file_path, 0, 4096) else {
+    let Some(buf) = read_range(file_path, 0, CODEX_HEADER_BYTES) else {
         return String::new();
     };
     let text = String::from_utf8_lossy(&buf);
@@ -164,19 +170,19 @@ pub fn read_codex_cwd(file_path: &str) -> String {
 
 fn extract_cwd(text: &str) -> Option<String> {
     let mut from = 0;
-    while let Some(i) = text[from..].find("\"cwd\"") {
+    while let Some(i) = text[from..].find(CWD_KEY) {
         let i = from + i;
-        let mut j = i + 5;
+        let mut j = i + CWD_KEY.len();
         let rest = &text[j..];
         let ws = rest.char_indices().find(|(_, c)| !crate::util::is_regex_space(*c)).map(|(k, _)| k).unwrap_or(rest.len());
         j += ws;
         let Some(after) = text[j..].strip_prefix(':') else {
-            from = i + 5;
+            from = i + CWD_KEY.len();
             continue;
         };
         let ws = after.char_indices().find(|(_, c)| !crate::util::is_regex_space(*c)).map(|(k, _)| k).unwrap_or(after.len());
         let Some(after) = after[ws..].strip_prefix('"') else {
-            from = i + 5;
+            from = i + CWD_KEY.len();
             continue;
         };
         // `((?:\\.|[^"\\])*)"`: pares `\x` (x sin terminador de línea) o char suelto.
@@ -284,7 +290,7 @@ pub fn list_recent_codex_rollouts(root: &str, within_ms: i64, now: i64) -> Vec<S
 
 /// `computeCodexContext(filePath)` → (pct, tokens, limit).
 pub fn compute_codex_context(file_path: &str) -> Option<(f64, f64, f64)> {
-    let lines = crate::claude::read_last_lines(file_path, 400);
+    let lines = crate::claude::read_last_lines(file_path, CODEX_CONTEXT_LINES);
     let mut info: Option<Js> = None;
     for line in lines.iter().rev() {
         let Ok(r) = Js::parse(line) else {
@@ -327,7 +333,7 @@ pub fn cursor_projects_root(home: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::{basename, stat};
+    use crate::util::stat;
 
     fn line(s: &str) -> String {
         parse_codex_line(s).unwrap().join("\n")
@@ -388,6 +394,5 @@ mod tests {
     fn context_math() {
         assert_eq!(clamp01(50.0 / 100.0), 0.5);
         assert!(stat(".").is_some());
-        let _ = basename;
     }
 }

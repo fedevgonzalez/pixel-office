@@ -9,6 +9,8 @@ const EXIT_TAG: &str = "<command-name>/exit</command-name>";
 const CLAUDE_DEFAULT_CONTEXT: f64 = 200_000.0;
 const CLAUDE_1M_CONTEXT: f64 = 1_000_000.0;
 const USAGE_TAIL_BYTES: u64 = 512 * 1024;
+/// Líneas del final que se miran para el usage más reciente.
+const CLAUDE_CONTEXT_LINES: usize = 200;
 
 /// `resolveFolderName(hashName)`: DFS con poda sobre los guiones del hash.
 pub fn resolve_folder_name(hash_name: &str) -> String {
@@ -179,7 +181,7 @@ pub fn read_last_lines(file_path: &str, max_lines: usize) -> Vec<String> {
 
 /// `computeClaudeContext(filePath)` → (pct, tokens, limit).
 pub fn compute_claude_context(file_path: &str) -> Option<(f64, f64, f64)> {
-    let lines = read_last_lines(file_path, 200);
+    let lines = read_last_lines(file_path, CLAUDE_CONTEXT_LINES);
     let mut usage: Option<Js> = None;
     for line in lines.iter().rev() {
         let Ok(r) = Js::parse(line) else {

@@ -38,6 +38,18 @@ impl Agent {
     }
 }
 
+/// Espera mínima y máxima del ciclo (el tope evita dormir de más si un deadline se corre).
+const TICK_MIN: Duration = Duration::from_millis(5);
+const TICK_MAX: Duration = Duration::from_millis(250);
+/// Lectura del socket al drenar: sólo lo que ya llegó.
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(5);
+/// Poll de cada sesión (`setInterval(…, 1000)` del JS).
+const SESSION_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Paso de espera del hilo de /usage para poder cortar en el stop.
+const USAGE_SLEEP_STEP: Duration = Duration::from_millis(250);
+/// Puerto cuando la URL no lo trae.
+const DEFAULT_WS_PORT: u16 = 80;
+
 #[derive(Clone)]
 pub struct Config {
     pub server_url: String,
@@ -107,7 +119,7 @@ fn spawn_usage_poller(cfg: UsageConfig, stop: Arc<AtomicBool>, tx: Sender<Vec<Js
             }
             let mut waited = 0_u64;
             while waited < usage::USAGE_POLL_INTERVAL_MS && !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(USAGE_SLEEP_STEP);
                 waited += 250;
             }
         }
@@ -126,7 +138,7 @@ fn connect_ws(url: &str) -> Result<WebSocket<TcpStream>, String> {
         Some(i) if !authority[i + 1..].is_empty() && authority[i + 1..].bytes().all(|b| b.is_ascii_digit()) => {
             (&authority[..i], authority[i + 1..].parse::<u16>().unwrap_or(80))
         }
-        _ => (authority, 80),
+        _ => (authority, DEFAULT_WS_PORT),
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.collect();
@@ -136,7 +148,7 @@ fn connect_ws(url: &str) -> Result<WebSocket<TcpStream>, String> {
         match crate::net::connect_nonblocking(addr, crate::net::CONNECT_TIMEOUT) {
             Ok(stream) => {
                 let (ws, _resp) = tungstenite::client(url, stream).map_err(|e| e.to_string())?;
-                stream_ok(&ws);
+                set_initial_read_timeout(&ws);
                 return Ok(ws);
             }
             Err(e) => last_err = e.to_string(),
@@ -145,8 +157,8 @@ fn connect_ws(url: &str) -> Result<WebSocket<TcpStream>, String> {
     Err(last_err)
 }
 
-fn stream_ok(ws: &WebSocket<TcpStream>) {
-    let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(5)));
+fn set_initial_read_timeout(ws: &WebSocket<TcpStream>) {
+    let _ = ws.get_ref().set_read_timeout(Some(SOCKET_READ_TIMEOUT));
 }
 
 impl Reporter {
@@ -257,7 +269,7 @@ impl Reporter {
         for s in &self.sessions {
             next = next.min(s.next_poll);
         }
-        let until = (next - now).clamp(Duration::from_millis(5), Duration::from_millis(250));
+        let until = (next - now).clamp(TICK_MIN, TICK_MAX);
         if self.close_pending || !self.connected {
             std::thread::sleep(until);
             return;
@@ -274,7 +286,7 @@ impl Reporter {
     }
 
     fn drain_socket(&mut self, ws: &mut WebSocket<TcpStream>) {
-        if ws.get_ref().set_read_timeout(Some(Duration::from_millis(5))).is_err() {
+        if ws.get_ref().set_read_timeout(Some(SOCKET_READ_TIMEOUT)).is_err() {
             self.drop_connection();
             return;
         }
@@ -592,7 +604,7 @@ impl Reporter {
             file_path: file_path.to_string(),
             agent,
             cursor_parser,
-            next_poll: Instant::now() + Duration::from_secs(1),
+            next_poll: Instant::now() + SESSION_POLL_INTERVAL,
         };
         self.sessions.push(session);
 
@@ -635,7 +647,7 @@ impl Reporter {
             .collect();
         for path in due {
             let Some(i) = self.session_index(&path) else { continue };
-            self.sessions[i].next_poll += Duration::from_secs(1);
+            self.sessions[i].next_poll += SESSION_POLL_INTERVAL;
             self.read_new_lines(&path);
         }
     }
@@ -737,7 +749,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn url_parsing() {
+    fn connect_errors() {
         // Solo valida que la latencia de conexión falle rápido con un host cerrado.
         assert!(connect_ws("ws://127.0.0.1:1/").is_err());
         assert!(connect_ws("wss://x/").is_err());

@@ -41,6 +41,8 @@ const MUTEX_NAME: &str = "Global\\PixelOfficeAutoLaunch";
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const STOP_GRACE: Duration = Duration::from_secs(10);
+/// Paso de espera del vigía cuando no hay reporter que atender.
+const IDLE_SLEEP: Duration = Duration::from_millis(100);
 
 /// Ctrl+C / Ctrl+Break: el ciclo principal lo ve en el próximo tick (≤ 250 ms).
 #[cfg(windows)]
@@ -121,7 +123,7 @@ fn run_supervisor(cfg: reporter::Config, usage_cfg: usage::UsageConfig) {
             }
             Action::ConfirmStop => {
                 // `Start-Sleep -Seconds 10` con el reporter todavía atendiendo.
-                if !run_for(&mut reporter, &shutdown, STOP_GRACE) {
+                if !run_for(&mut reporter, STOP_GRACE) {
                     break;
                 }
                 if !win::process_running("claude") {
@@ -135,7 +137,7 @@ fn run_supervisor(cfg: reporter::Config, usage_cfg: usage::UsageConfig) {
             }
             Action::Nothing => {}
         }
-        if !run_for(&mut reporter, &shutdown, CHECK_INTERVAL) {
+        if !run_for(&mut reporter, CHECK_INTERVAL) {
             break;
         }
     }
@@ -146,11 +148,7 @@ fn run_supervisor(cfg: reporter::Config, usage_cfg: usage::UsageConfig) {
 
 /// Hace tick al reporter (o duerme si no hay) hasta el vencimiento o el shutdown.
 #[cfg(windows)]
-fn run_for(
-    reporter: &mut Option<reporter::Reporter>,
-    _shutdown: &Arc<AtomicBool>,
-    how_long: Duration,
-) -> bool {
+fn run_for(reporter: &mut Option<reporter::Reporter>, how_long: Duration) -> bool {
     let deadline = Instant::now() + how_long;
     while Instant::now() < deadline {
         match reporter {
@@ -159,7 +157,7 @@ fn run_for(
                     return false;
                 }
             }
-            None => std::thread::sleep(Duration::from_millis(100)),
+            None => std::thread::sleep(IDLE_SLEEP),
         }
         if shutdown_requested() {
             return false;

@@ -10,6 +10,14 @@ use crate::util::{clamp01, home_dir, join, log, math_round, now_ms};
 
 pub const USAGE_POLL_INTERVAL_MS: u64 = 60 * 1000;
 const USAGE_TOKEN_SKEW_MS: f64 = 5.0 * 60.0 * 1000.0;
+/// Tope por pedido HTTP (fetch con AbortController a los 10 s).
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pausa antes del único reintento ante falla transitoria.
+const USAGE_RETRY_DELAY: Duration = Duration::from_millis(1500);
+/// Caracteres del cuerpo que se muestran en un refresh fallido.
+const ERROR_BODY_CHARS: usize = 120;
+/// Largo máximo del id de cuenta (`slice(0, 32)`).
+const SLUG_MAX_LEN: usize = 32;
 const USAGE_LAST_GOOD_TTL_MS: f64 = 60.0 * 60.0 * 1000.0;
 pub const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -77,7 +85,7 @@ fn http_result(status: u16, body: Option<String>) -> HttpResult {
 }
 
 fn http_client() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build()
+    ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build()
 }
 
 /// `anthropicGet(pathname, accessToken)`.
@@ -157,7 +165,7 @@ fn refresh_oauth(cfg: &UsageConfig, refresh_token: &Js) -> Option<Js> {
             return None;
         }
         let text = body.unwrap_or_default();
-        let cut = text.char_indices().map(|(i, _)| i).nth(120).unwrap_or(text.len());
+        let cut = text.char_indices().map(|(i, _)| i).nth(ERROR_BODY_CHARS).unwrap_or(text.len());
         log(&format!("Token refresh failed: HTTP {status} {}", &text[..cut]));
         return None;
     }
@@ -223,12 +231,11 @@ pub fn slugify(s: &str) -> String {
     }
     let trimmed = slug.trim_matches('-');
     // slice(0, 32) cuenta unidades UTF-16; con ASCII es lo mismo.
-    trimmed.chars().take(32).collect::<String>() + if trimmed.is_empty() { "account" } else { "" }
+    trimmed.chars().take(SLUG_MAX_LEN).collect::<String>() + if trimmed.is_empty() { "account" } else { "" }
 }
 
 /// `loadUsageStore()`.
 pub fn load_usage_store(cfg: &UsageConfig) -> Js {
-    let _ = &cfg.store_path;
     if let Ok(raw) = fs::read_to_string(&cfg.store_path) {
         if let Ok(d) = Js::parse(&raw) {
             if matches!(d.get("accounts"), Some(Js::Arr(_))) {
@@ -342,7 +349,7 @@ fn account_source(acct: &Js, usage: &Js) -> Option<Js> {
 fn fetch_usage_resilient(cfg: &UsageConfig, access_token: &str) -> HttpResult {
     let mut r = anthropic_get(cfg, "/api/oauth/usage", access_token);
     if !r.ok && r.status != 401 && r.status != 403 {
-        std::thread::sleep(Duration::from_millis(1500));
+        std::thread::sleep(USAGE_RETRY_DELAY);
         r = anthropic_get(cfg, "/api/oauth/usage", access_token);
     }
     r
@@ -403,8 +410,7 @@ pub fn compute_usage_sources(cfg: &UsageConfig, state: &mut UsageState) -> Vec<J
                 Js::Num(n) => Some(*n),
                 _ => None,
             });
-            if let Some(exp) = expires_at.filter(|e| *e - now > USAGE_TOKEN_SKEW_MS) {
-                let _ = exp;
+            if expires_at.filter(|e| *e - now > USAGE_TOKEN_SKEW_MS).is_some() {
                 access_token = Some(acct.get("accessToken").cloned().unwrap_or(Js::Null));
             } else if let Some(rt) = acct.get("refreshToken").filter(|t| t.truthy()).cloned() {
                 if let Some(r) = refresh_oauth(cfg, &rt) {
@@ -424,7 +430,6 @@ pub fn compute_usage_sources(cfg: &UsageConfig, state: &mut UsageState) -> Vec<J
         let fresh_cached = cached
             .filter(|(_, ts)| (now - *ts as f64) < USAGE_LAST_GOOD_TTL_MS)
             .map(|(source, _)| source.clone());
-
 
         // Sin token (refresh falló): retener el último valor mientras sea fresco; si
         // nunca hubo, pedir re-login; si venció, omitir (desconectar).
