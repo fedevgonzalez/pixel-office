@@ -120,7 +120,7 @@ fn spawn_usage_poller(cfg: UsageConfig, stop: Arc<AtomicBool>, tx: Sender<Vec<Js
             let mut waited = 0_u64;
             while waited < usage::USAGE_POLL_INTERVAL_MS && !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(USAGE_SLEEP_STEP);
-                waited += USAGE_SLEEP_STEP.as_millis();
+                waited += USAGE_SLEEP_STEP.as_millis() as u64;
             }
         }
     });
