@@ -1,0 +1,30 @@
+[package]
+name = "reporter-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Pixel Office reporter (auto-launch.ps1 + pixel-office-reporter.js) en un solo binario Rust"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+tungstenite = "0.28"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+chrono = "0.4"
+unicode-normalization = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
